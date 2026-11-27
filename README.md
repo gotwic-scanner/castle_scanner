@@ -1,3 +1,7 @@
+# v1.0.9.23 - WASM mappings for game build 2.84.0_b4700bcf04
+
+Updated map navigation to slot 64057 (function 128862) and kingdom switching to slot 64054 (function 128893). Both entry points verified live at X125 Y325 and Kingdom 301.
+
 # v1.0.9.22 - WASM mappings for game build 2.83.0_7e051755d3
 
 Updated map navigation to slot 63922 (function 126674) and kingdom switching to slot 63919 (function 126705). Both entry points verified live; original map position restored after testing.
