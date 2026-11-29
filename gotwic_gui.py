@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# GOTWiC Scanner GUI package release: 1.0.9.23
+# GOTWiC Scanner GUI package release: 1.0.9.24
 """GOTWiC Scanner desktop GUI. Runs the original scanner as a separate process."""
 import csv
 import argparse
@@ -13,6 +13,9 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from sqlite_storage import SnapshotCache, migrate_csvs, export_snapshot, cleanup
 from web_upload import upload_csv, UPLOAD_ENDPOINT
 from discord_webhook import validate_webhook, send_kingdom_report, send_test
 from gotwic_scanner_v2_2 import ignored_castle
@@ -29,25 +32,6 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, 
 BASE = Path(__file__).resolve().parent
 SCANNER = BASE / 'gotwic_scanner_v2_2.py'
 COLUMNS = ['kingdom','x','y','map_id','name','player_id','status','status_source','last_status_utc','last_seen_utc','observations']
-
-def read_snapshots(folder):
-    scans = []
-    for path in sorted(folder.glob('*.csv'), reverse=True):
-        if not re.match(r'^\d+_\d{8}_\d{6}_\d{6}(?:_migrated_\d+)?\.csv$', path.name):
-            continue
-        try:
-            with path.open(encoding='utf-8-sig', newline='') as f:
-                reader = csv.DictReader(f)
-                if not set(COLUMNS).issubset(reader.fieldnames or []):
-                    continue
-                rows = list(reader)
-            stamps = {r['last_seen_utc'] for r in rows}
-            if len(stamps) > 1:
-                continue
-            scans.append((path, rows))
-        except (OSError, UnicodeError, csv.Error):
-            continue
-    return scans
 
 def movements(scans):
     """Compare consecutive snapshots of each kingdom; never infer moves from absence."""
@@ -128,10 +112,23 @@ class MainWindow(QMainWindow):
         self.current_scan_kingdom = None
         self.messages = queue.Queue()
         self.scans = []
+        self.storage_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sqlite-storage')
+        self.snapshot_cache = SnapshotCache()
+        self.imported_folders = set()
+        self.storage_jobs = 0
+        self.refresh_busy = False
+        self.refresh_again = False
+        self.power_saves_pending = 0
+        self.bulk_power_received = 0
+        self.bulk_power_ack = 0
+        self.bulk_results_finished = False
+        self.live_dirty = False
+        self.last_live_refresh = 0.0
         self.latest = []
         self.active_scan_csv = None  # Exact CSV emitted by the latest completed GUI scan.
         self.pending_scan_csv = None
         self.live_results = []
+        self.live_lookup = {}
         self.upload_pending = 0
         self.upload_queue = queue.Queue()
         self.upload_worker = None
@@ -159,12 +156,6 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(150)
-        moved, errors = migrate_root_csv()
-        if moved:
-            self.console.append(f'CSV migration: moved {len(moved)} file(s) into {CSV_DIR}')
-        for error in errors:
-            self.console.append('CSV migration warning: ' + error)
-        self.cleanup_expired_csv()
         self.refresh_data()
         self.check_sql_on_startup()
 
@@ -191,7 +182,7 @@ class MainWindow(QMainWindow):
                     conn.close()
                 self.messages.put(('sql_check', (True, 'SQL connected — import enabled')))
             except Exception as exc:
-                self.messages.put(('sql_check', (False, f'SQL unavailable — CSV only ({exc})')))
+                self.messages.put(('sql_check', (False, f'SQL unavailable — SQLite storage ({exc})')))
         threading.Thread(target=worker, daemon=True).start()
 
     def build_scanner(self):
@@ -319,7 +310,7 @@ class MainWindow(QMainWindow):
         tab = QWidget(); layout = QVBoxLayout(tab)
         self.scan_table = self.make_table(['File','Kingdom','Castles','Unprotected','Protected','Unknown'])
         self.move_table = self.make_table(['Kingdom','Player','Player ID','Previous X,Y','New X,Y','Detected in scan'])
-        layout.addWidget(QLabel('CSV scan snapshots')); layout.addWidget(self.scan_table)
+        layout.addWidget(QLabel('SQLite scan snapshots')); layout.addWidget(self.scan_table)
         layout.addWidget(QLabel('Movement between consecutive snapshots (matching player IDs)')); layout.addWidget(self.move_table)
         self.tabs.addTab(tab,'Scan & Movement History')
 
@@ -328,15 +319,18 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         self.port = QSpinBox(); self.port.setRange(1,65535); self.port.setValue(9222)
         self.folder = QLineEdit(str(CSV_DIR)); self.folder.setReadOnly(True)
-        choose = QPushButton('Choose CSV folder'); choose.clicked.connect(self.choose_folder)
+        choose = QPushButton('Choose data folder'); choose.clicked.connect(self.choose_folder)
         folder_row = QHBoxLayout(); folder_row.addWidget(self.folder); folder_row.addWidget(choose)
-        form.addRow('Chrome debugging port',self.port); form.addRow('CSV snapshot folder',folder_row)
+        form.addRow('Chrome debugging port',self.port); form.addRow('Local data folder',folder_row)
         layout.addLayout(form)
-        reload_btn = QPushButton('Reload CSV snapshots'); reload_btn.clicked.connect(self.refresh_data)
+        reload_btn = QPushButton('Import CSV / reload database'); reload_btn.clicked.connect(lambda: self.refresh_data(True))
         layout.addWidget(reload_btn)
-        delete_csv_btn = QPushButton('Delete all CSV files')
+        delete_csv_btn = QPushButton('Delete all stored snapshots')
         delete_csv_btn.clicked.connect(self.delete_all_csv_files)
         layout.addWidget(delete_csv_btn)
+        export_btn = QPushButton('Export latest snapshot as CSV')
+        export_btn.clicked.connect(self.export_latest_csv)
+        layout.addWidget(export_btn)
         self.power_timing_profile = QComboBox()
         for key in PROFILES:
             self.power_timing_profile.addItem(key.capitalize(), key)
@@ -345,9 +339,9 @@ class MainWindow(QMainWindow):
         self.csv_retention_days = QSpinBox()
         self.csv_retention_days.setRange(0, 36500)
         self.csv_retention_days.setSpecialValueText('0 — keep indefinitely')
-        form.addRow('Auto CSV cleanup (days)', self.csv_retention_days)
-        layout.addWidget(QLabel('0 = keep CSV files indefinitely; cleanup runs at startup and after scans.'))
-        layout.addWidget(QLabel('SQL import is enabled when MySQL is reachable; CSV storage is always active.'))
+        form.addRow('Snapshot retention (days)', self.csv_retention_days)
+        layout.addWidget(QLabel('0 = keep SQLite snapshots indefinitely; legacy CSV originals are preserved.'))
+        layout.addWidget(QLabel('Local SQLite storage is always active. Optional MySQL import remains available.'))
         # The only website-upload setting; enabled by default on upgrade and fresh install.
         self.web_enabled = QCheckBox('Enable CSV upload')
         layout.addWidget(self.web_enabled)
@@ -452,8 +446,6 @@ class MainWindow(QMainWindow):
         if not self.web_enabled.isChecked():
             return
         csv_path = Path(path)
-        if not csv_path.is_file():
-            return
         self.upload_queue.put(csv_path)
         self.upload_pending += 1
         if self.upload_worker is None or not self.upload_worker.is_alive():
@@ -464,7 +456,12 @@ class MainWindow(QMainWindow):
         while True:
             csv_path = self.upload_queue.get()
             try:
-                result = upload_csv(csv_path, UPLOAD_ENDPOINT)
+                exported = export_snapshot(csv_path)
+                try:
+                    result = upload_csv(exported, UPLOAD_ENDPOINT)
+                finally:
+                    exported.unlink(missing_ok=True)
+                    exported.parent.rmdir()
                 self.messages.put(('upload_ok', (csv_path.name, result)))
             except Exception as exc:
                 self.messages.put(('upload_error', (csv_path.name, str(exc))))
@@ -499,43 +496,54 @@ class MainWindow(QMainWindow):
         return t
 
     @staticmethod
-    def fill_table(table, rows, row_statuses=None):
-        header = table.horizontalHeader()
-        sort_col = header.sortIndicatorSection()
-        sort_order = header.sortIndicatorOrder()
+    def fill_table(table, rows, row_statuses=None, identities=None, identity_column=0):
+        # Populate bounded chunks so even a large history cannot monopolize Qt.
+        generation = getattr(table, '_fill_generation', 0) + 1
+        table._fill_generation = generation
+        if not getattr(table, '_filling', False):
+            header = table.horizontalHeader()
+            table._saved_sort = (header.sortIndicatorSection(), header.sortIndicatorOrder())
+        table._filling = True
         table.setSortingEnabled(False)
+        table.setEnabled(False)
         table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            status = row_statuses[i] if row_statuses and i < len(row_statuses) else None
-            if status is None and len(row) > 6 and str(row[6]).upper() in (
-                'PROTECTED', 'UNPROTECTED', 'UNKNOWN', 'FERVOR'
-            ):
-                status = str(row[6]).upper()
-            if status == 'PROTECTED':
-                text_color = QColor('#ff7777')  # light red text
-            elif status == 'UNPROTECTED':
-                text_color = QColor('#78e08f')  # light green text
-            elif status in ('UNKNOWN', 'FERVOR'):
-                text_color = QColor('#ffd166')  # light amber text
+        columns = [table.horizontalHeaderItem(j).text() for j in range(table.columnCount())]
+        def chunk(start=0):
+            if table._fill_generation != generation:
+                return
+            table.setUpdatesEnabled(False)
+            end = min(start + 200, len(rows))
+            for i in range(start, end):
+                row = rows[i]
+                status = row_statuses[i] if row_statuses and i < len(row_statuses) else None
+                if status is None and len(row)>6 and str(row[6]).upper() in ('PROTECTED','UNPROTECTED','UNKNOWN','FERVOR'):
+                    status = str(row[6]).upper()
+                color = {'PROTECTED':'#ff7777','UNPROTECTED':'#78e08f','UNKNOWN':'#ffd166','FERVOR':'#ffd166'}.get(status)
+                for j, value in enumerate(row):
+                    column = columns[j]
+                    kind = TruceItem if column == 'Truce Status' else NumericItem if column in ('Power (M)','X','Y') else QTableWidgetItem
+                    item = kind(str(value if value is not None else ''))
+                    if column in ('Power (M)','X','Y'):
+                        try: item.setData(Qt.ItemDataRole.UserRole, float(value) if value is not None and str(value).strip() else -1.0)
+                        except (ValueError,TypeError): item.setData(Qt.ItemDataRole.UserRole, -1.0)
+                    if column == 'Truce Status':
+                        item.setData(Qt.ItemDataRole.UserRole, {'UNPROTECTED':0,'UNKNOWN':1,'FERVOR':1,'PROTECTED':2}.get(str(value).upper(),3))
+                    if color:
+                        item.setForeground(QBrush(QColor(color)))
+                    if identities is not None and j == identity_column:
+                        item.setData(Qt.ItemDataRole.UserRole, identities[i])
+                    table.setItem(i,j,item)
+            table.setUpdatesEnabled(True)
+            if end < len(rows):
+                QTimer.singleShot(0, table, lambda: chunk(end))
             else:
-                text_color = None
-            for j, value in enumerate(row):
-                column_name = table.horizontalHeaderItem(j).text()
-                item_type = (TruceItem if column_name == 'Truce Status' else
-                             NumericItem if column_name in ('Power (M)', 'X', 'Y') else
-                             QTableWidgetItem)
-                item = item_type(str(value if value is not None else ''))
-                if column_name in ('Power (M)', 'X', 'Y'):
-                    try: item.setData(Qt.ItemDataRole.UserRole, float(value) if value is not None and str(value).strip() else -1.0)
-                    except (ValueError, TypeError): item.setData(Qt.ItemDataRole.UserRole, -1.0)
-                if str(table.horizontalHeaderItem(j).text()) == 'Truce Status':
-                    item.setData(Qt.ItemDataRole.UserRole, {'UNPROTECTED':0,'UNKNOWN':1,'FERVOR':1,'PROTECTED':2}.get(str(value).upper(),3))
-                if text_color is not None:
-                    item.setForeground(QBrush(text_color))
-                table.setItem(i, j, item)
-        table.setSortingEnabled(True)
-        if sort_col >= 0: table.sortItems(sort_col, sort_order)
-        table.resizeRowsToContents()
+                table._filling = False
+                table.setEnabled(True)
+                table.setSortingEnabled(True)
+                col, order = table._saved_sort
+                if col >= 0:
+                    table.sortItems(col, order)
+        chunk()
 
     def toggle_unknown_filter(self, checked):
         self.live_status_filter.setCurrentIndex(3 if checked else 0)
@@ -578,18 +586,7 @@ class MainWindow(QMainWindow):
                        r.get('kingdom'), r['x'], r['y'], r.get('name') or '').casefold())]
         rows = [[r.get('kingdom', ''), self.gui_player_name(r.get('kingdom'), r['x'], r['y'], r['name']), r['x'], r['y'], ('Fervor' if str(r['status']).upper() == 'UNKNOWN' else r['status']), r.get('power', 0)] for r in visible]
         statuses = [r['status'] for r in visible]
-        self.fill_table(self.live_table, rows, statuses)
-        for i, record in enumerate(visible):
-            # Sortable tables may reorder on insertion; find the exact row by coordinates.
-            for j in range(self.live_table.rowCount()):
-                try:
-                    if (str(self.live_table.item(j, 0).text()) == str(record.get('kingdom', ''))
-                        and int(self.live_table.item(j, 2).text()) == int(record['x'])
-                        and int(self.live_table.item(j, 3).text()) == int(record['y'])):
-                        self.live_table.item(j, 1).setData(Qt.ItemDataRole.UserRole, record['name'])
-                        break
-                except (AttributeError, ValueError):
-                    continue
+        self.fill_table(self.live_table, rows, statuses, [r['name'] for r in visible], 1)
         # Statistics reflect all eligible observations, independent of table filters.
         # Each kingdom gets its own row; the final row aggregates the entire batch.
         grouped = {}
@@ -623,90 +620,98 @@ class MainWindow(QMainWindow):
                     font.setBold(True)
                     item.setFont(font)
                 self.stats_table.setItem(row, col, item)
-        self.stats_table.resizeRowsToContents()
+        self.live_dirty = False
+        self.last_live_refresh = time.monotonic()
 
     def choose_folder(self):
-        folder=QFileDialog.getExistingDirectory(self,'CSV folder',self.folder.text())
+        folder=QFileDialog.getExistingDirectory(self,'Local data folder',self.folder.text())
         if folder:
             self.folder.setText(folder); self.refresh_data()
 
-    def cleanup_expired_csv(self):
-        """Remove CSVs older than the configured retention using creation time on Windows."""
-        days = self.web_settings.value('csv_retention_days', 14, type=int)
-        if days <= 0:
-            return
-        import time
-        cutoff = time.time() - days * 86400
-        folder = Path(self.folder.text())
-        deleted = 0
-        failures = []
-        for path in folder.glob('*.csv'):
+    def _storage_submit(self, work, finished=None):
+        self.storage_jobs += 1
+        future = self.storage_executor.submit(work)
+        def completed(job):
             try:
-                if path.stat().st_ctime < cutoff:
-                    path.unlink()
-                    deleted += 1
-            except OSError as exc:
-                failures.append(f'{path.name}: {exc}')
-        if deleted or failures:
-            for attr in ('active_scan_csv', 'pending_scan_csv', 'upload_last_csv'):
-                candidate = getattr(self, attr)
-                if candidate is not None and not candidate.is_file():
-                    setattr(self, attr, None)
-            self.console.append(f'Automatic CSV cleanup ({days} days): deleted {deleted} file(s)')
-            if failures:
-                self.console.append('Automatic CSV cleanup errors: ' + '; '.join(failures))
+                result, error = job.result(), None
+            except Exception as exc:
+                result, error = None, str(exc)
+            self.messages.put(('storage_done', (finished, result, error)))
+        future.add_done_callback(completed)
+
+    def cleanup_expired_csv(self):
+        # Executed by the refresh worker; never walk CSVs on the GUI thread.
+        self.refresh_data()
 
     def delete_all_csv_files(self):
-        """Immediately remove every .csv file in the selected snapshot folder."""
+        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None or self.power_saves_pending:
+            self.status.setText('Finish scanning and power saves before deleting snapshots')
+            return
+        if QMessageBox.question(self, 'Delete snapshots',
+                'Delete all snapshots in this local database? Original imported CSVs will be kept.') != QMessageBox.StandardButton.Yes:
+            return
         folder = Path(self.folder.text())
-        deleted = 0
-        failures = []
-        for path in folder.glob('*.csv'):
-            try:
-                path.unlink()
-                deleted += 1
-            except OSError as exc:
-                failures.append(f'{path.name}: {exc}')
-        # Forget deleted snapshots and any pending upload reference to a missing file.
-        if self.active_scan_csv is not None and not self.active_scan_csv.is_file():
-            self.active_scan_csv = None
-        if self.pending_scan_csv is not None and not self.pending_scan_csv.is_file():
-            self.pending_scan_csv = None
-        if self.upload_last_csv is not None and not self.upload_last_csv.is_file():
-            self.upload_last_csv = None
-        self.refresh_data()
-        self.console.append(f'CSV cleanup: deleted {deleted} file(s) from {folder}')
-        if failures:
-            self.console.append('CSV cleanup errors: ' + '; '.join(failures))
-        self.status.setText(f'Deleted {deleted} CSV file(s)' + (f'; {len(failures)} failed' if failures else ''))
+        def done(count, error):
+            if error:
+                self.status.setText('Snapshot deletion failed: '+error)
+                return
+            self.active_scan_csv = self.pending_scan_csv = None
+            self.status.setText(f'Deleted {count} snapshots')
+            self.refresh_data()
+        self._storage_submit(lambda: cleanup(folder, all_scans=True), done)
 
-    def refresh_data(self):
-        self.scans=read_snapshots(Path(self.folder.text()))
-        # The scanner can write CSV files outside the GUI's configured folder.
-        # Never silently substitute an older snapshot for the current run.
-        if self.active_scan_csv is not None:
-            path = self.active_scan_csv
-            try:
-                with path.open(encoding='utf-8-sig', newline='') as stream:
-                    reader = csv.DictReader(stream)
-                    if not set(COLUMNS).issubset(reader.fieldnames or []):
-                        raise ValueError('CSV columns do not match the scanner format')
-                    rows = list(reader)
-                if len({r['last_seen_utc'] for r in rows}) > 1:
-                    raise ValueError('CSV contains multiple scan timestamps')
-                self.scans = [(p, rs) for p, rs in self.scans if p.resolve() != path.resolve()]
-                self.scans.insert(0, (path, rows))
-            except (OSError, UnicodeError, csv.Error, ValueError) as exc:
-                self.scans = []
-                self.status.setText(f'Latest scan snapshot unavailable: {exc}')
-        self.latest=self.scans[0][1] if self.scans else []
-        self.filter_castles()
-        summary=[]
-        for path,rows in self.scans:
-            count=lambda status:sum(r['status']==status for r in rows)
-            summary.append([path.name,rows[0]['kingdom'] if rows else path.name.split('_')[0],len(rows),count('UNPROTECTED'),count('PROTECTED'),count('UNKNOWN')])
-        self.fill_table(self.scan_table,summary)
-        self.fill_table(self.move_table,movements(self.scans))
+    def export_latest_csv(self):
+        if not self.scans:
+            self.status.setText('No saved snapshot to export')
+            return
+        path = self.scans[0][0]
+        destination, _ = QFileDialog.getSaveFileName(self, 'Export snapshot', str(path), 'CSV files (*.csv)')
+        if destination:
+            self._storage_submit(lambda: export_snapshot(path, destination),
+                lambda result, error: self.status.setText('CSV export failed: '+error if error else 'CSV exported: '+str(result)))
+
+    def refresh_data(self, import_legacy=False):
+        if self.refresh_busy:
+            self.refresh_again = True
+            return
+        self.refresh_busy = True
+        folder = Path(self.folder.text()).resolve()
+        active = self.active_scan_csv
+        days = self.web_settings.value('csv_retention_days', 14, type=int)
+        def work():
+            errors = []
+            if folder not in self.imported_folders or import_legacy:
+                if folder == CSV_DIR.resolve():
+                    _, errors = migrate_root_csv()
+                errors += migrate_csvs(folder)
+                self.imported_folders.add(folder)
+            cleanup(folder, days)
+            scans = self.snapshot_cache.load(folder, active)
+            summary = []
+            for path, rows in scans:
+                counts = {key: 0 for key in ('UNPROTECTED','PROTECTED','UNKNOWN')}
+                for record in rows:
+                    key = record.get('status')
+                    if key in counts: counts[key] += 1
+                summary.append([path.name, rows[0]['kingdom'] if rows else path.name.split('_')[0],
+                    len(rows),counts['UNPROTECTED'],counts['PROTECTED'],counts['UNKNOWN']])
+            return scans, summary, movements(scans), errors
+        def done(result, error):
+            self.refresh_busy = False
+            if error:
+                self.status.setText('Local database load failed: '+error)
+            elif folder == Path(self.folder.text()).resolve():
+                self.scans, summary, moves, errors = result
+                self.latest = self.scans[0][1] if self.scans else []
+                self.filter_castles()
+                self.fill_table(self.scan_table, summary)
+                self.fill_table(self.move_table, moves)
+                for note in errors:
+                    self.console.append('CSV import: '+note)
+            if self.refresh_again:
+                self.refresh_again = False
+                self.refresh_data()
+        self._storage_submit(work, done)
 
     def explorer_rows(self):
         """Yield (snapshot path, record) pairs without collapsing historical observations."""
@@ -730,17 +735,8 @@ class MainWindow(QMainWindow):
                           r.get('x', ''), r.get('y', ''),
                           ('Fervor' if str(r.get('status', 'UNKNOWN')).upper() == 'UNKNOWN' else r.get('status', 'UNKNOWN')), r.get('status_source', ''),
                           r.get('last_seen_utc', '')] for _, r in filtered],
-                        [str(r.get('status', 'UNKNOWN')).upper() for _, r in filtered])
-        for _path, record in filtered:
-            for j in range(self.castles_table.rowCount()):
-                try:
-                    if (int(self.castles_table.item(j, 1).text()) == int(record['x'])
-                        and int(self.castles_table.item(j, 2).text()) == int(record['y'])
-                        and self.castles_table.item(j, 5).text() == str(record['last_seen_utc'])):
-                        self.castles_table.item(j, 0).setData(Qt.ItemDataRole.UserRole, record['name'])
-                        break
-                except (AttributeError, ValueError):
-                    continue
+                        [str(r.get('status', 'UNKNOWN')).upper() for _, r in filtered],
+                        [r['name'] for _, r in filtered])
         all_rows = [r for _, r in source]
         mode = self.explorer_history.currentText()
         self.summary.setText(
@@ -749,7 +745,10 @@ class MainWindow(QMainWindow):
             f'Snapshots: {len(self.scans) if self.explorer_history.currentIndex() == 1 else min(len(self.scans), 1)}')
 
     def start_scan(self):
-        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None:
+        if self.power_saves_pending:
+            self.status.setText('Finishing the previous power save')
+            return
+        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None or self.power_saves_pending:
             return
         if not SCANNER.exists():
             QMessageBox.critical(self, 'Missing scanner', str(SCANNER)); return
@@ -773,13 +772,14 @@ class MainWindow(QMainWindow):
             'show': self.show_filter.currentText(), 'buffer': self.buffer.value(),
             'mask': str(maskfile), 'sql': self.enable_sql.isChecked(),
             'verbose': self.verbose_power.isChecked(),
-            'timing': self.power_timing_profile.currentData()
+            'timing': self.power_timing_profile.currentData(), 'storage_dir': self.folder.text()
         }
         self.pending_scan_csv = None
         self.active_scan_csv = None
         self.player.clear()
         self.console.clear()
         self.live_results = []
+        self.live_lookup = {}
         self.refresh_live_table()
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
@@ -801,7 +801,7 @@ class MainWindow(QMainWindow):
         cmd = [sys.executable, '-u', str(SCANNER), '--kingdom', str(kingdom),
                '--mode', cfg['mode'], '--port', str(cfg['port']), '--show', cfg['show'],
                '--buf', str(cfg['buffer']), '--report', str(report), '--mask', cfg['mask'],
-               '--auto-start', '--power-timing-profile', cfg['timing']]
+               '--auto-start', '--power-timing-profile', cfg['timing'], '--storage-dir', cfg['storage_dir']]
         if not cfg['sql']: cmd.append('--no-db')
         if cfg['verbose']: cmd.append('--verbose')
         self.pending_scan_csv = None
@@ -843,7 +843,7 @@ class MainWindow(QMainWindow):
     def stop_scan(self):
         if not self.proc or self.proc.poll() is not None:return
         if not self.ready_sent:
-            self.console.append('Cancelling before scan start (no CSV will be created).')
+            self.console.append('Cancelling before scan start (no snapshot will be created).')
             self.proc.terminate()
             self.stop_btn.setEnabled(False)
             return
@@ -859,11 +859,21 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(False)
 
     def tick(self):
+        if self.live_dirty and not getattr(self.live_table, '_filling', False) and time.monotonic()-self.last_live_refresh >= 0.5:
+            self.refresh_live_table()
         self.poll_power()
         self.poll_bulk_power()
         for _ in range(300):
             try:kind,value=self.messages.get_nowait()
             except queue.Empty:break
+            if kind == 'storage_done':
+                callback, result, error = value
+                self.storage_jobs = max(0, self.storage_jobs-1)
+                if callback:
+                    callback(result, error)
+                elif error:
+                    self.status.setText('Local storage failed: '+error)
+                continue
             if kind == 'discord_test':
                 self.discord_test.setEnabled(True)
                 self.discord_status.setText(value[1])
@@ -900,8 +910,10 @@ class MainWindow(QMainWindow):
                     status = status.upper()
                     if ignored_castle(name, x, y):
                         continue
-                    self.live_results.append({'kingdom': self.current_scan_kingdom, 'name': name.strip(), 'x': int(x), 'y': int(y), 'status': status})
-                    self.refresh_live_table()
+                    record = {'kingdom': self.current_scan_kingdom, 'name': name.strip(), 'x': int(x), 'y': int(y), 'status': status}
+                    self.live_results.append(record)
+                    self.live_lookup.setdefault((str(self.current_scan_kingdom),int(x),int(y),name.strip()),[]).append(record)
+                    self.live_dirty = True
                     continue
                 lowered = clean_line.casefold()
                 # Do not show raw tracebacks, encoding errors, or scanner error details in the GUI.
@@ -912,7 +924,7 @@ class MainWindow(QMainWindow):
                     'could not encode', 'unicodeencodeerror'
                 )):
                     continue
-                if clean_line.startswith('CSV:'):
+                if clean_line.startswith('SQLite:'):
                     raw_path = clean_line.partition(':')[2].strip().strip('"')
                     if raw_path:
                         self.pending_scan_csv = Path(raw_path)
@@ -928,13 +940,13 @@ class MainWindow(QMainWindow):
                 if self.report_path.exists():
                     try:
                         report = json.loads(self.report_path.read_text(encoding='utf-8'))
-                        successful = successful and not report.get('errors') and (report.get('csv_export') or {}).get('status') == 'success'
+                        successful = successful and not report.get('errors') and (report.get('sqlite_storage') or {}).get('status') == 'success'
                     except (OSError, ValueError) as exc:
                         successful = False
                         self.console.append(f'Could not load kingdom report: {exc}')
                 else:
                     successful = False
-                if successful and completed_csv is not None and completed_csv.is_file():
+                if successful and completed_csv is not None and str(completed_csv) == str((report.get('sqlite_storage') or {}).get('filename')):
                     self.active_scan_csv = completed_csv
                     self.batch_completed += 1
                     # Persist only a genuinely completed kingdom, including the last batch member.
@@ -942,7 +954,7 @@ class MainWindow(QMainWindow):
                     self.kingdom.setValue(int(self.current_scan_kingdom))
                     # v1.0.9.16: scan completion does not trigger a website upload.
                     # Upload only after an individual or bulk power lookup saves power.
-                    self.cleanup_expired_csv()
+                    # Retention is performed by the background refresh worker.
                     for info in report.get('gui_alliances', []):
                         try:
                             self.remember_gui_alliance(info['kingdom'], info['x'], info['y'],
@@ -985,7 +997,7 @@ class MainWindow(QMainWindow):
             self.request_power_from_live()
 
     def request_power_from_live(self, keep_open=False):
-        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None:
+        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None or self.power_saves_pending:
             QMessageBox.warning(self, 'Busy', 'Finish the active scan or power lookup first.')
             return
         row = self.live_table.currentRow()
@@ -1034,7 +1046,7 @@ class MainWindow(QMainWindow):
             self.request_power()
 
     def request_power(self, keep_open=False):
-        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None:
+        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None or self.power_saves_pending:
             QMessageBox.warning(self, 'Busy', 'Finish the active scan or power lookup first.')
             return
         row = self.castles_table.currentRow()
@@ -1075,16 +1087,13 @@ class MainWindow(QMainWindow):
             return False
 
     def start_bulk_power(self, status):
-        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None:
+        if self.proc is not None or self.power_proc is not None or self.bulk_power_status is not None or self.power_saves_pending:
             QMessageBox.warning(self, 'Busy', 'Finish the active scan or power lookup first.')
             return
         if not self.scans:
             QMessageBox.information(self, 'No scan', 'No completed scan snapshot is available.')
             return
         snapshot, rows = self.scans[0]
-        if not snapshot.is_file():
-            QMessageBox.warning(self, 'Snapshot unavailable', 'The latest scan CSV is missing.')
-            return
         eligible = [r for r in rows if (str(r.get('status', '')).upper() in ('UNPROTECTED', 'UNKNOWN') if status == 'UNPROTECTED' else str(r.get('status', '')).upper() == status)
                     and not self.has_power(r)
                     and not ignored_castle(r.get('name'), r.get('x'), r.get('y'))]
@@ -1109,6 +1118,9 @@ class MainWindow(QMainWindow):
         self.bulk_power_queue = targets
         self.bulk_power_total = len(targets)
         self.bulk_power_done = 0
+        self.bulk_power_received = 0
+        self.bulk_power_ack = 0
+        self.bulk_results_finished = False
         self.bulk_power_failed = 0
         self.bulk_power_saved = 0
         self.bulk_power_csv = Path(snapshot)
@@ -1156,9 +1168,14 @@ class MainWindow(QMainWindow):
             self.finish_bulk_power()
 
     def finish_bulk_power(self):
+        if self.power_saves_pending:
+            self.bulk_results_finished = True
+            return
+        self.bulk_results_finished = False
+        self.refresh_data()
         self.flush_manual_power_reports()
         status = self.bulk_power_status
-        # All per-castle CSV writes have completed before queuing the upload.
+        # All SQLite power transactions must commit before queuing the upload.
         saved = self.bulk_power_saved
         snapshot = self.bulk_power_csv
         self.bulk_power_saved = 0
@@ -1194,9 +1211,10 @@ class MainWindow(QMainWindow):
             if result.get('fatal'):
                 self.console.append(f"Bulk CDP initialization failed: {result['fatal']}")
                 continue
-            if self.bulk_power_done >= len(self.bulk_power_queue):
+            if self.bulk_power_received >= len(self.bulk_power_queue):
                 continue
-            target = self.bulk_power_queue[self.bulk_power_done]
+            target = self.bulk_power_queue[self.bulk_power_received]
+            self.bulk_power_received += 1
             self.power_target = target
             self.handle_power_result(result)
             self.power_target = None
@@ -1273,71 +1291,95 @@ class MainWindow(QMainWindow):
         self.power_target = None
 
     def lookup_castle_status(self, target):
-        # Match the exact CSV snapshot and castle identity; never infer status from GUI filters.
-        try:
-            with Path(target['csv']).open(encoding='utf-8-sig', newline='') as handle:
-                for row in csv.DictReader(handle):
-                    if (str(row.get('kingdom')) == str(target['kingdom'])
-                            and str(row.get('x')) == str(target['x'])
-                            and str(row.get('y')) == str(target['y'])
-                            and str(row.get('name')) == str(target['name'])
-                            and str(row.get('last_seen_utc')) == str(target['stamp'])):
-                        return str(row.get('status') or 'UNKNOWN').upper()
-        except (OSError, csv.Error, UnicodeError, KeyError):
-            pass
+        for path, rows in self.scans:
+            if str(path) != str(target['csv']):
+                continue
+            for row in rows:
+                if (str(row.get('kingdom'))==str(target['kingdom']) and
+                    str(row.get('x'))==str(target['x']) and str(row.get('y'))==str(target['y']) and
+                    row.get('name')==target['name'] and row.get('last_seen_utc')==target['stamp']):
+                    return str(row.get('status') or 'UNKNOWN').upper()
         return 'UNKNOWN'
 
     def handle_power_result(self, result):
+        target = dict(self.power_target)
+        self.power_saves_pending += 1
+        def work():
+            if not result.get('success'):
+                raise ValueError(result.get('error') or 'Power extraction failed')
+            if result.get('player') != target['name']:
+                raise ValueError('Returned player name does not match the selected castle')
+            from power_storage import save_power
+            return save_power(target, result['power_millions'], return_status=True)
+        def done(saved, error):
+            self.power_saves_pending -= 1
+            value, status = saved if saved is not None else (None, 'UNKNOWN')
+            completed = dict(result, _stored_status=status)
+            if self.bulk_power_status is not None:
+                self.bulk_power_ack += 1
+            self.power_target = target
+            try:
+                self.apply_power_result(completed, value, error)
+            finally:
+                self.power_target = None
+            if self.bulk_results_finished and self.power_saves_pending == 0:
+                self.finish_bulk_power()
+        self._storage_submit(work, done)
+
+    def apply_power_result(self, result, saved_value, storage_error):
         try:
             if not result.get('success'):
                 raise ValueError(result.get('error') or 'Power extraction failed')
             target = self.power_target
             if result.get('player') != target['name']:
                 raise ValueError('Returned player name does not match the selected castle')
-            from power_storage import save_power
-            value = save_power(target, result['power_millions'])
+            if storage_error:
+                raise ValueError(storage_error)
+            value = saved_value
             self.remember_gui_alliance(target['kingdom'], target['x'], target['y'],
                                        target['name'], result.get('alliance'))
-            self.refresh_data()
-            for castle in self.live_results:
-                if (castle['name'] == target['name'] and castle['x'] == target['x']
-                        and castle['y'] == target['y']):
-                    castle['power'] = f'{value:.3f}'
-            self.refresh_live_table()
+            if self.bulk_power_status is None:
+                self.refresh_data()
+            key = (str(target['kingdom']),int(target['x']),int(target['y']),target['name'])
+            for castle in self.live_lookup.get(key, []):
+                castle['power'] = f'{value:.3f}'
+            self.live_dirty = True
             report_castle = {'kingdom': int(target['kingdom']), 'name': target['name'],
                              'x': target['x'], 'y': target['y'],
-                             'status': self.lookup_castle_status(target),
+                             'status': result.get('_stored_status', 'UNKNOWN'),
                              'power_millions': float(value)}
             if self.bulk_power_status is not None:
                 self.bulk_power_saved += 1
                 self.manual_power_reports.append(report_castle)
             else:
                 self.queue_discord_report(target['kingdom'], [report_castle], manual=True)
-                # The atomic CSV save has finished; upload the updated snapshot.
+                # The SQLite transaction committed; export/upload the updated snapshot.
                 self.start_web_upload(target['csv'])
             self.status.setText(f"Power saved: {target['name']} — {value:.3f} M")
             if self.bulk_power_status is not None:
-                self.console.append(f'Bulk power {self.bulk_power_done + 1}/{self.bulk_power_total}: {target["name"]} — {value:.3f} M')
+                self.console.append(f'Bulk power {self.bulk_power_ack}/{self.bulk_power_total}: {target["name"]} — {value:.3f} M')
         except Exception as exc:
             self.status.setText('Power lookup failed — snapshot unchanged')
             if self.bulk_power_status is None:
                 QMessageBox.warning(self, 'Power lookup', str(exc))
             else:
                 self.bulk_power_failed += 1
-                self.console.append(f'Bulk power failed ({self.bulk_power_done + 1}/{self.bulk_power_total}): {self.power_target["name"]} — {exc}')
+                self.console.append(f'Bulk power failed ({self.bulk_power_ack}/{self.bulk_power_total}): {self.power_target["name"]} — {exc}')
 
     def closeEvent(self,event):
-        if self.upload_pending:
+        if self.upload_pending or self.storage_jobs:
+            self.status.setText('Finishing pending storage or upload work before closing')
             event.ignore()
             return
         if (self.proc is not None and self.proc.poll() is None) or self.power_proc is not None or self.bulk_power_status is not None:
             QMessageBox.warning(self,'Scanner active','Finish or stop the scanner before closing the GUI.')
             event.ignore();return
+        self.storage_executor.shutdown(wait=False)
         event.accept()
 
 
 # Multi-file, changed-only updater. Release manifest lists every distributable file.
-APP_VERSION = '1.0.9.23'
+APP_VERSION = '1.0.9.24'
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/gotwic-scanner/castle_scanner/main/"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 15

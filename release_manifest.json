@@ -1,5 +1,5 @@
 {
-  "version": "1.0.9.23",
+  "version": "1.0.9.24",
   "files": [
     {
       "path": "CREATE_SHORTCUT.ps1",
@@ -13,13 +13,13 @@
     },
     {
       "path": "GUI_README.md",
-      "size": 30939,
-      "sha256": "6b7862f050762187b3016eb98e6c021df2f9634d629f8107ba972ebbb71b6629"
+      "size": 33495,
+      "sha256": "42ebfe28d5b50880e446926c5ca6e6a4f3c5d478f9caceccc792b5e623dcb218"
     },
     {
       "path": "README.md",
-      "size": 30939,
-      "sha256": "6b7862f050762187b3016eb98e6c021df2f9634d629f8107ba972ebbb71b6629"
+      "size": 33495,
+      "sha256": "42ebfe28d5b50880e446926c5ca6e6a4f3c5d478f9caceccc792b5e623dcb218"
     },
     {
       "path": "RUN_GUI.bat",
@@ -29,7 +29,7 @@
     {
       "path": "VERSION",
       "size": 9,
-      "sha256": "b07f260f05a571a39ebc17eb6e4f0007125f9348f89df1d6ed8b0fcf974dec5f"
+      "sha256": "86baeed3022063bdef1072ddb7ef025c7852fdb98e9eef77ca52f7ae58ccba5c"
     },
     {
       "path": "castle_power_detector.py",
@@ -38,8 +38,8 @@
     },
     {
       "path": "csv_storage.py",
-      "size": 919,
-      "sha256": "5cc72bf9f9af9fba811d99edbc26e4957905fcff4c6f9916a7eaf4d2e76c65ec"
+      "size": 1032,
+      "sha256": "4def237a234d8a324da4a19c460633377ca573ee0d991091b51e366322cceabe"
     },
     {
       "path": "decode_bubble_events.py",
@@ -58,8 +58,8 @@
     },
     {
       "path": "gotwic_gui.py",
-      "size": 78276,
-      "sha256": "955d311523ded0e401da8e8d874212428553bd3fe4b79011228734f446fcf9c1"
+      "size": 81775,
+      "sha256": "8ef4b0410b3f6848d625be7f1ffce54108ee9ab79f279bec1443b088c94dcc61"
     },
     {
       "path": "gotwic_kingdom542_production_mask.json",
@@ -68,8 +68,8 @@
     },
     {
       "path": "gotwic_scanner_v2_2.py",
-      "size": 34556,
-      "sha256": "2d049713897e9f9cec0d054458ef6da744804ddd14609090719b02c9944e754f"
+      "size": 34275,
+      "sha256": "93bfb8fbf20449d6eda3b730b8b6e6d9978ef1739bcce59c589a5ad9204f887f"
     },
     {
       "path": "license_client.py",
@@ -88,8 +88,8 @@
     },
     {
       "path": "power_storage.py",
-      "size": 3558,
-      "sha256": "7ecd6007a543893a3df3b83b451c72afb013443f5f97d4bfd69f094a6c58df13"
+      "size": 2680,
+      "sha256": "9f58f20831936c087cc97694fa6157e73d6826f47e15aa77a601103828cdb218"
     },
     {
       "path": "power_timing.py",
@@ -100,6 +100,11 @@
       "path": "requirements_gui.txt",
       "size": 85,
       "sha256": "d6aefcb763ac9ae9f1144a6d4556c5b92e8c41e65c7787b787ebfb0cbdbfa62a"
+    },
+    {
+      "path": "sqlite_storage.py",
+      "size": 10786,
+      "sha256": "3dcc5c186f3bc7ef6a58281e9a526477decfe7f47ddaedea799f7a1f7c6b4cb9"
     },
     {
       "path": "startup.py",

@@ -177,32 +177,11 @@ def snapshot_rows(tracker,kingdom,stamp):
 CASTLE_COLUMNS = ('kingdom','x','y','map_id','name','player_id','status',
                   'status_source','last_status_utc','last_seen_utc','observations')
 
-def export_csv(rows, kingdom, stamp):
-    """Write the complete scan snapshot in the dedicated csv directory, even with --no-db.
-
-    Use a UTC timestamp with microseconds so separate scans never overwrite each other.
-    Empty nullable values import as SQL NULL when the import tool is configured to
-    interpret empty fields as NULL.
-    """
-    filename = f'{kingdom}_{stamp.strftime("%Y%m%d_%H%M%S_%f")}.csv'
+def save_local_snapshot(rows, kingdom, stamp, folder=None):
     from csv_storage import CSV_DIR
-    CSV_DIR.mkdir(parents=True, exist_ok=True)
-    target = CSV_DIR / filename
-    temporary = target.with_suffix('.csv.tmp')
-    try:
-        with temporary.open('w', encoding='utf-8-sig', newline='') as output:
-            writer = csv.writer(output)
-            writer.writerow(CASTLE_COLUMNS)
-            for row in rows:
-                writer.writerow([value.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
-                                 if isinstance(value, dt.datetime)
-                                 else ('' if value is None else value)
-                                 for value in row])
-        os.replace(temporary, target)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-    return str(target)
+    from sqlite_storage import save_scan
+    return save_scan(rows, kingdom, stamp, folder or CSV_DIR)
+
 
 def import_mysql(args,rows,stamp):
     import pymysql
@@ -230,6 +209,7 @@ def main():
         signal.signal(signal.SIGBREAK, lambda signum, frame: (_ for _ in ()).throw(KeyboardInterrupt()))
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--port',type=int,default=9222)
+    p.add_argument('--storage-dir',default=None,help='Local SQLite snapshot directory')
     p.add_argument('--kingdom',type=int,required=True,help='Kingdom to select in the game before scanning and to use for snapshots')
     p.add_argument('--show',choices=('ALL','OPEN'),type=str.upper,default='ALL',help='Console: ALL castles (default), or OPEN for UNPROTECTED only')
     p.add_argument('--player',default=None,help='Console: show only player names containing this text (case-insensitive); does not filter database or report')
@@ -285,7 +265,7 @@ def main():
             p.error(f'Unable to load scan mask: {exc}')
     stamp=dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     report={'version':'2.2','scan_utc':stamp.isoformat()+'Z','kingdom':a.kingdom,'mode':a.mode,
-            'step_x':25,'step_y':13,'delay_seconds':0,'errors':[],'import':None,'csv_export':None,'castles':[]}
+            'step_x':25,'step_y':13,'delay_seconds':0,'errors':[],'import':None,'sqlite_storage':None,'castles':[]}
     tracker=ColorTracker('K','gotwic_v1_unused.csv','gotwic_v1_unused_open.csv',quiet=True,show=a.show,player=a.player,color=enable_vt())
     active={'castle_frames':0,'decoder_errors':[],'power_profiles':[],'power_decode_errors':[],'power_visit':None}
     missing_points=[]; retry_attempts=0; response_waits=[]; batch_stats={'completed':0,'short':0,'max_outstanding':0}
@@ -527,7 +507,7 @@ def main():
                            'average_batch_duration_seconds':round(sum(response_waits)/len(response_waits),4) if response_waits else None,
                            'castle_9001_frames':active['castle_frames'],
                            'decoded_castles':len(rows),'elapsed_seconds':round(time.monotonic()-origin,3)}
-        report['csv_export']={'status':'success','filename':export_csv(rows,a.kingdom,stamp),'row_count':len(rows)}
+        report['sqlite_storage']={'status':'success','filename':save_local_snapshot(rows,a.kingdom,stamp,a.storage_dir),'row_count':len(rows)}
         report['missing_points']=missing_points
         if (missing_points or active['castle_frames']<jumps) and not a.no_db:
             report['import']={'status':'skipped_incomplete','row_count':0}
@@ -582,7 +562,7 @@ def main():
         inserted = import_result.get('row_count', 0) if import_result.get('status') == 'success' else 0
         print(f'Total Castles : {len(summary_rows)} | Unprotected : {unprotected} | Protected : {protected} | run-time : {elapsed:.2f}s', flush=True)
         print(f'SQL state : {inserted}', flush=True)
-        if (report.get('csv_export') or {}).get('status') == 'success':
-            print('CSV:',report['csv_export']['filename'],flush=True)
+        if (report.get('sqlite_storage') or {}).get('status') == 'success':
+            print('SQLite:',report['sqlite_storage']['filename'],flush=True)
         print('Report:',a.report,flush=True)
 if __name__=='__main__':main()

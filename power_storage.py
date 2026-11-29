@@ -1,9 +1,6 @@
 """Persist manually detected power to exactly one current snapshot record."""
-import csv
 import datetime as dt
 import os
-from pathlib import Path
-import tempfile
 
 
 def _match(row, target):
@@ -15,22 +12,14 @@ def _match(row, target):
             str(row.get('last_seen_utc')) == str(target['stamp']))
 
 
-def save_power(target, power_millions):
+def save_power(target, power_millions, return_status=False):
     value = float(power_millions)
     if not (0 <= value < 1e15):
         raise ValueError('Invalid castle power')
     value_text = f'{value:.3f}'
-    csv_path = Path(target['csv'])
-    with csv_path.open('r',encoding='utf-8-sig',newline='') as handle:
-        reader=csv.DictReader(handle)
-        columns=reader.fieldnames
-        if not columns or 'status_source' not in columns:
-            raise ValueError('Snapshot has no status_source column')
-        rows=list(reader)
-    matches=[row for row in rows if _match(row,target)]
-    if len(matches)!=1:
-        raise ValueError(f'Expected one matching snapshot record, found {len(matches)}')
-    # If SQL is enabled, update SQL first; do not silently fall back to CSV on failure.
+    from sqlite_storage import matching_record, update_power
+    record = matching_record(target)
+    # If SQL is enabled, update SQL first; do not silently ignore a remote SQL failure.
     if target.get('sql'):
         import pymysql
         conn=pymysql.connect(host=os.getenv('GOTWIC_DB_HOST','127.0.0.1'),
@@ -62,18 +51,5 @@ def save_power(target, power_millions):
             raise
         finally:
             conn.close()
-    matches[0]['status_source']=value_text
-    temp=None
-    try:
-        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8-sig',newline='',
-                 dir=str(csv_path.parent),prefix=csv_path.name+'.',suffix='.tmp',delete=False) as handle:
-            temp=Path(handle.name)
-            writer=csv.DictWriter(handle,fieldnames=columns)
-            writer.writeheader()
-            writer.writerows(rows)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp,csv_path)
-    finally:
-        if temp and temp.exists(): temp.unlink()
-    return value
+    update_power(target, value)
+    return (value, record['status']) if return_status else value

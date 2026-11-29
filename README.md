@@ -1,3 +1,43 @@
+# v1.0.9.24 - SQLite storage and responsive multi-kingdom scanning
+
+Scan snapshots and power values are now stored locally in `scanner_results.db`
+in the selected Local data folder (default: the existing `csv` subfolder).
+SQLite is included with Python; no extra installation or database server is needed.
+
+- Completed scans are appended in transactions. Each scan retains its own timestamp
+  and castle observations, including movement history. New scans never replace old scans.
+- Power saves update only the exact castle and scan identity using an index.
+- Legacy scanner CSVs are imported automatically once per file. Original CSV files
+  are preserved. Use Settings > Import CSV / reload database for files added later.
+  CSVs modified after import do not silently overwrite the database.
+- Storage, CSV migration, history loading, and power saves run in a background worker.
+  Unchanged snapshots are cached; live table updates are batched and large tables
+  are populated in chunks so Qt can continue processing user input.
+- Settings > Export latest snapshot as CSV creates a compatible CSV on demand.
+  Existing website uploads remain silent and happen after power retrieval and
+  persistence finish, including all saves in a bulk lookup. Temporary upload CSVs
+  are removed afterwards. Scan completion alone does not trigger an upload.
+- Optional MySQL import and existing Discord reporting are retained.
+- The existing retention-days setting now applies to database snapshots. Zero keeps
+  them indefinitely. Cleanup and Delete all stored snapshots preserve imported CSV
+  originals. Deleted imports are tracked so they do not reappear on the next import.
+- The updater installs only application files: it never overwrites the SQLite database.
+
+Upgrade: extract the full package into the existing application folder, then use
+RUN_GUI.bat as before. Keep your old CSV files in their existing csv subfolder
+(or select the folder containing them in Settings). The first import may take
+longer than normal startup; the GUI remains responsive during the import.
+
+The live database should stay on a local disk. To back up an open database, use
+SQLite's backup facility; copying only the .db file while it is open can omit data
+still in its WAL. A stopped application's database can be copied normally after
+all its processes have exited. Do not include a user's database in update manifests.
+
+Retains the verified game build 2.84.0_b4700bcf04 mappings:
+map navigation slot 64057 / function 128862; kingdom selector slot 64054 / function 128893.
+
+---
+
 # v1.0.9.23 - WASM mappings for game build 2.84.0_b4700bcf04
 
 Updated map navigation to slot 64057 (function 128862) and kingdom switching to slot 64054 (function 128893). Both entry points verified live at X125 Y325 and Kingdom 301.
