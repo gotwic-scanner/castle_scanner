@@ -73,13 +73,14 @@ def save_scan(rows, kingdom, stamp, folder):
     # A logical snapshot reference, not an eagerly generated CSV.
     return str(Path(folder).resolve() / name)
 
-def migrate_csvs(folder):
+def migrate_csvs(folder, source_folder=None):
     """Import each unchanged legacy file once. Never modify or delete source CSVs."""
     folder = Path(folder)
     errors = []
+    source_folder = Path(source_folder) if source_folder is not None else folder
     db = connect(folder)
     try:
-        for path in folder.glob('*.csv'):
+        for path in source_folder.glob('*.csv'):
             match = PATTERN.fullmatch(path.name)
             if not match:
                 continue

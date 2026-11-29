@@ -1,3 +1,18 @@
+# v1.0.9.25 - CSV uploads disabled by default
+
+Settings > Disable CSV upload is checked by default on fresh installs and upgrades.
+With this setting checked, scans, history, and power lookups read and write SQLite
+directly. No automatic CSV export or website upload is performed. Legacy root-folder CSVs are imported directly without copying CSV files. Previously enabled
+upload settings do not opt you into uploading in this release.
+
+Uncheck the setting to explicitly enable the existing upload flow. Only then is a
+temporary CSV generated from SQLite after power saves finish; it is removed after
+upload. Pending uploads are skipped if the setting is disabled before processing.
+The setting is remembered across restarts. Export latest snapshot as CSV remains
+available as an explicit manual action regardless of the upload setting.
+
+---
+
 # v1.0.9.24 - SQLite storage and responsive multi-kingdom scanning
 
 Scan snapshots and power values are now stored locally in `scanner_results.db`

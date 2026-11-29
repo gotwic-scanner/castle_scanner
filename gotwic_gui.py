@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# GOTWiC Scanner GUI package release: 1.0.9.24
+# GOTWiC Scanner GUI package release: 1.0.9.25
 """GOTWiC Scanner desktop GUI. Runs the original scanner as a separate process."""
 import csv
 import argparse
@@ -20,7 +20,7 @@ from web_upload import upload_csv, UPLOAD_ENDPOINT
 from discord_webhook import validate_webhook, send_kingdom_report, send_test
 from gotwic_scanner_v2_2 import ignored_castle
 from power_timing import PROFILES, DEFAULT_PROFILE
-from csv_storage import CSV_DIR, migrate_root_csv
+from csv_storage import CSV_DIR
 
 from PySide6.QtCore import Qt, QTimer, QSettings
 from PySide6.QtGui import QColor, QBrush
@@ -342,9 +342,10 @@ class MainWindow(QMainWindow):
         form.addRow('Snapshot retention (days)', self.csv_retention_days)
         layout.addWidget(QLabel('0 = keep SQLite snapshots indefinitely; legacy CSV originals are preserved.'))
         layout.addWidget(QLabel('Local SQLite storage is always active. Optional MySQL import remains available.'))
-        # The only website-upload setting; enabled by default on upgrade and fresh install.
-        self.web_enabled = QCheckBox('Enable CSV upload')
-        layout.addWidget(self.web_enabled)
+        # Uploads are opt-in, including upgrades from releases that enabled them by default.
+        self.web_disabled = QCheckBox('Disable CSV upload')
+        layout.addWidget(self.web_disabled)
+        layout.addWidget(QLabel('Default: no upload. Data is read directly from SQLite; no automatic CSV files are created.'))
         self.web_settings = QSettings('GOTWiC', 'Scanner')
         self.buffer.setValue(max(1, min(48, self.web_settings.value('scan_buffer', 24, type=int))))
         self.buffer.valueChanged.connect(lambda value: self.web_settings.setValue('scan_buffer', value))
@@ -355,10 +356,10 @@ class MainWindow(QMainWindow):
             lambda _index: self.web_settings.setValue('power_timing_profile', self.power_timing_profile.currentData()))
         self.csv_retention_days.setValue(self.web_settings.value('csv_retention_days', 14, type=int))
         self.csv_retention_days.valueChanged.connect(lambda days: self.web_settings.setValue('csv_retention_days', days))
-        # New setting key intentionally enables uploads by default for upgrades from
-        # releases where the old checkbox was forcibly disabled.
-        self.web_enabled.setChecked(self.web_settings.value('web_upload_enabled_v10915', True, type=bool))
-        self.web_enabled.toggled.connect(self.save_web_settings)
+        self.upload_allowed = threading.Event()
+        self.web_disabled.setChecked(self.web_settings.value('csv_upload_disabled_v10925', True, type=bool))
+        self.web_disabled.toggled.connect(self.save_web_settings)
+        self.save_web_settings()
 
         discord_group = QGroupBox('Discord Webhook Reporting')
         discord_form = QFormLayout(discord_group)
@@ -439,11 +440,16 @@ class MainWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def save_web_settings(self):
-        self.web_settings.setValue('web_upload_enabled_v10915', self.web_enabled.isChecked())
+        disabled = self.web_disabled.isChecked()
+        self.web_settings.setValue('csv_upload_disabled_v10925', disabled)
+        if disabled:
+            self.upload_allowed.clear()
+        else:
+            self.upload_allowed.set()
 
     def start_web_upload(self, path):
         """Queue a snapshot only after a power lookup saved its updated values."""
-        if not self.web_enabled.isChecked():
+        if self.web_disabled.isChecked():
             return
         csv_path = Path(path)
         self.upload_queue.put(csv_path)
@@ -456,8 +462,14 @@ class MainWindow(QMainWindow):
         while True:
             csv_path = self.upload_queue.get()
             try:
+                if not self.upload_allowed.is_set():
+                    self.messages.put(('upload_skipped', None))
+                    continue
                 exported = export_snapshot(csv_path)
                 try:
+                    if not self.upload_allowed.is_set():
+                        self.messages.put(('upload_skipped', None))
+                        continue
                     result = upload_csv(exported, UPLOAD_ENDPOINT)
                 finally:
                     exported.unlink(missing_ok=True)
@@ -682,7 +694,7 @@ class MainWindow(QMainWindow):
             errors = []
             if folder not in self.imported_folders or import_legacy:
                 if folder == CSV_DIR.resolve():
-                    _, errors = migrate_root_csv()
+                    errors += migrate_csvs(folder, source_folder=BASE)
                 errors += migrate_csvs(folder)
                 self.imported_folders.add(folder)
             cleanup(folder, days)
@@ -891,6 +903,9 @@ class MainWindow(QMainWindow):
                 self.enable_sql.setEnabled(connected)
                 self.enable_sql.setToolTip(note)
                 self.console.append(note)
+                continue
+            if kind == 'upload_skipped':
+                self.upload_pending = max(0, self.upload_pending - 1)
                 continue
             if kind == 'upload_ok':
                 self.upload_pending = max(0, self.upload_pending - 1)
@@ -1379,7 +1394,7 @@ class MainWindow(QMainWindow):
 
 
 # Multi-file, changed-only updater. Release manifest lists every distributable file.
-APP_VERSION = '1.0.9.24'
+APP_VERSION = '1.0.9.25'
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/gotwic-scanner/castle_scanner/main/"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 15
