@@ -1,3 +1,12 @@
+# v1.0.9.26 - Game build 2.84.0_5b79d4ae38
+
+Updated the verified WASM function identities: navigation uses slot 64057,
+function 128864; kingdom selection uses slot 64054, function 128895.
+Both were verified live at X125 Y325 and K301, then the original position was restored.
+Retains SQLite storage and CSV uploads disabled by default.
+
+---
+
 # v1.0.9.25 - CSV uploads disabled by default
 
 Settings > Disable CSV upload is checked by default on fresh installs and upgrades.
