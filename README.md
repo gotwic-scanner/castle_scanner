@@ -1,3 +1,11 @@
+# v1.0.9.27 - Game build 2.84.0_1390318add
+
+Navigation: slot 64055, function 128880. Kingdom selector: slot 64052, function 128911.
+Verified live at X125 Y325 and K301; original K542 X477 Y619 position restored.
+Retains SQLite storage and CSV uploads disabled by default.
+
+---
+
 # v1.0.9.26 - Game build 2.84.0_5b79d4ae38
 
 Updated the verified WASM function identities: navigation uses slot 64057,

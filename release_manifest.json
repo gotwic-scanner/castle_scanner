@@ -1,5 +1,5 @@
 {
-  "version": "1.0.9.26",
+  "version": "1.0.9.27",
   "files": [
     {
       "path": "CREATE_SHORTCUT.ps1",
@@ -13,13 +13,13 @@
     },
     {
       "path": "GUI_README.md",
-      "size": 35194,
-      "sha256": "4b8426b29c7260ac3242fdd9832cae108069c8a9434fe0229ef273033614d883"
+      "size": 35472,
+      "sha256": "945e3b2ec0c9b7aa94d0019e92fda8d9e5565f37d6d4fce09690f4cf03a2405a"
     },
     {
       "path": "README.md",
-      "size": 35194,
-      "sha256": "4b8426b29c7260ac3242fdd9832cae108069c8a9434fe0229ef273033614d883"
+      "size": 35472,
+      "sha256": "945e3b2ec0c9b7aa94d0019e92fda8d9e5565f37d6d4fce09690f4cf03a2405a"
     },
     {
       "path": "RUN_GUI.bat",
@@ -29,7 +29,7 @@
     {
       "path": "VERSION",
       "size": 9,
-      "sha256": "2409dfd1746ce0ad0d69f4eeb29717e6cf5ba6053e49ba005d2ac0574f29085d"
+      "sha256": "dd633a0aa74c46e69707f98c5a25107e7718506b98c9461aeda42b2bfbb12cf5"
     },
     {
       "path": "castle_power_detector.py",
@@ -59,7 +59,7 @@
     {
       "path": "gotwic_gui.py",
       "size": 82437,
-      "sha256": "65b88c5d0cad759b4a60e52a2f2c98f61499f9908faa7aaca7ec6c4b0e658700"
+      "sha256": "7cf066f33a9ae5eadc83a4b7ba11804ba0e75022184c505d335c20bede2734fa"
     },
     {
       "path": "gotwic_kingdom542_production_mask.json",
@@ -69,7 +69,7 @@
     {
       "path": "gotwic_scanner_v2_2.py",
       "size": 33707,
-      "sha256": "81c39dcfcbeb995cc59d5286fabbfbe555334423ac96ecfd793efcc333c629c9"
+      "sha256": "d0cacde1e534a2c43e81a4387c9b22a0409e28062cc64550141b373e65b35c81"
     },
     {
       "path": "license_client.py",
