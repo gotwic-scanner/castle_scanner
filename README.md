@@ -1,3 +1,11 @@
+# v1.0.9.28 - Game build 2.85.0_a30f6386fb
+
+Navigation: slot 65401, function 139320. Kingdom selector: slot 65398, function 139350.
+Both entry points verified live at X125 Y325 and K301; original position restored.
+Retains SQLite storage and CSV uploads disabled by default.
+
+---
+
 # v1.0.9.27 - Game build 2.84.0_1390318add
 
 Navigation: slot 64055, function 128880. Kingdom selector: slot 64052, function 128911.
