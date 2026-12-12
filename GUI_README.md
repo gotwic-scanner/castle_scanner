@@ -1,3 +1,7 @@
+# GOTWiC Scanner v1.0.9.29
+
+Updated for game build 2.85.0_7707403cc4. Navigation: table slot 65408, function 139330. Kingdom selection: table slot 65405, function 139360. Both functions verified in-game. Includes SQLite storage and CSV upload disabled by default.
+
 # v1.0.9.28 - Game build 2.85.0_a30f6386fb
 
 Navigation: slot 65401, function 139320. Kingdom selector: slot 65398, function 139350.
