@@ -1,3 +1,7 @@
+# GOTWiC Scanner v1.0.9.30
+
+Updated for game build 2.86.0_337cc13be8. Map navigation: slot 65506, function 150223. Kingdom selector: slot 65503, function 150253. Both verified live, including map response 9001. Use Buffer 1 to avoid server-busy responses during sweeps.
+
 # GOTWiC Scanner v1.0.9.29
 
 Updated for game build 2.85.0_7707403cc4. Navigation: table slot 65408, function 139330. Kingdom selection: table slot 65405, function 139360. Both functions verified in-game. Includes SQLite storage and CSV upload disabled by default.
